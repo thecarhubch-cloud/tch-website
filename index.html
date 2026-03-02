@@ -1,0 +1,1265 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>TCH — The Car Hub</title>
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@300;400;500;600;700;800;900&family=Barlow:ital,wght@0,300;0,400;0,500;1,300&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+<!-- Firebase SDK -->
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+  import { getFirestore, collection, addDoc, getDocs, orderBy, query } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+  import { getStorage, ref, uploadBytes, getDownloadURL } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-storage.js";
+  import { getAuth, signInWithPopup, GoogleAuthProvider, onAuthStateChanged, signOut } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js";
+
+  // ============================================================
+  // 🔧 CONFIGURAZIONE FIREBASE — Sostituisci con i tuoi valori
+  // ============================================================
+  const firebaseConfig = {
+    apiKey: "AIzaSyCOGacEBkDY1yVyISyS2LXufK9xDjT15bM",
+    authDomain: "tch-the-car-hub-a72fd.firebaseapp.com",
+    projectId: "tch-the-car-hub-a72fd",
+    storageBucket: "tch-the-car-hub-a72fd.firebasestorage.app",
+    messagingSenderId: "327085127773",
+    appId: "1:327085127773:web:061511be5275651efc35b4"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const db = getFirestore(app);
+  const storage = getStorage(app);
+  const auth = getAuth(app);
+  const provider = new GoogleAuthProvider();
+
+  // Expose globally
+  window._db = db;
+  window._storage = storage;
+  window._auth = auth;
+  window._provider = provider;
+  window._firebase = { collection, addDoc, getDocs, orderBy, query, ref, uploadBytes, getDownloadURL, signInWithPopup, onAuthStateChanged, signOut };
+
+  // Auth state observer
+  onAuthStateChanged(auth, (user) => {
+    window._currentUser = user;
+    updateAdminUI(user);
+  });
+
+  function updateAdminUI(user) {
+    const adminBadge = document.getElementById('admin-badge');
+    const loginBtn = document.getElementById('admin-login-btn');
+    const logoutBtn = document.getElementById('admin-logout-btn');
+    if (!adminBadge) return;
+    if (user) {
+      adminBadge.style.display = 'flex';
+      adminBadge.querySelector('.admin-name').textContent = user.displayName || user.email;
+      if (loginBtn) loginBtn.style.display = 'none';
+      if (logoutBtn) logoutBtn.style.display = 'block';
+      loadGalleryFromFirebase();
+      loadBookingsFromFirebase();
+    } else {
+      adminBadge.style.display = 'none';
+      if (loginBtn) loginBtn.style.display = 'block';
+      if (logoutBtn) logoutBtn.style.display = 'none';
+      loadGalleryFromFirebase(); // also load for visitors (public)
+    }
+  }
+
+  window.adminLogin = async () => {
+    try {
+      await signInWithPopup(auth, provider);
+    } catch(e) { console.error(e); }
+  };
+
+  window.adminLogout = async () => {
+    await signOut(auth);
+  };
+
+  // ============================================================
+  // FIRESTORE — Save booking
+  // ============================================================
+  window.saveBookingToFirebase = async (bookingData) => {
+    try {
+      const docRef = await addDoc(collection(db, "bookings"), {
+        ...bookingData,
+        createdAt: new Date().toISOString(),
+        status: "pending"
+      });
+      return docRef.id;
+    } catch(e) {
+      console.error("Errore salvataggio prenotazione:", e);
+      throw e;
+    }
+  };
+
+  // ============================================================
+  // FIRESTORE — Load bookings (admin only)
+  // ============================================================
+  window.loadBookingsFromFirebase = async () => {
+    if (!window._currentUser) return;
+    try {
+      const q = query(collection(db, "bookings"), orderBy("createdAt", "desc"));
+      const snap = await getDocs(q);
+      const bookings = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      renderAdminBookings(bookings);
+    } catch(e) { console.error(e); }
+  };
+
+  // ============================================================
+  // FIREBASE STORAGE — Upload gallery photo pair
+  // ============================================================
+  window.uploadGalleryPair = async (beforeFile, afterFile, meta) => {
+    const id = Date.now();
+    const beforeRef = ref(storage, `gallery/${id}_before`);
+    const afterRef = ref(storage, `gallery/${id}_after`);
+
+    await uploadBytes(beforeRef, beforeFile);
+    await uploadBytes(afterRef, afterFile);
+
+    const beforeURL = await getDownloadURL(beforeRef);
+    const afterURL = await getDownloadURL(afterRef);
+
+    await addDoc(collection(db, "gallery"), {
+      beforeURL, afterURL,
+      car: meta.car,
+      service: meta.service,
+      desc: meta.desc,
+      category: meta.category,
+      createdAt: new Date().toISOString()
+    });
+
+    return { beforeURL, afterURL };
+  };
+
+  // ============================================================
+  // FIRESTORE — Load gallery (public)
+  // ============================================================
+  window.loadGalleryFromFirebase = async () => {
+    try {
+      const q = query(collection(db, "gallery"), orderBy("createdAt", "desc"));
+      const snap = await getDocs(q);
+      const items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      window._galleryItems = items;
+      renderGallery(items);
+    } catch(e) {
+      console.error("Errore caricamento galleria:", e);
+      // Fallback to placeholder items if Firebase not configured yet
+      renderGallery([]);
+    }
+  };
+</script>
+
+<!-- Stripe -->
+<script src="https://js.stripe.com/v3/"></script>
+
+<!-- EmailJS -->
+<script src="https://cdn.jsdelivr.net/npm/@emailjs/browser@4/dist/email.min.js"></script>
+
+<style>
+:root {
+  --black: #080808;
+  --dark: #0f0f0f;
+  --panel: #151515;
+  --border: #222;
+  --accent: #C9AA71;
+  --accent-light: #e2c98a;
+  --text: #e6e6e6;
+  --muted: #5c5c5c;
+  --green: #4caf7d;
+  --red: #e05252;
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+html { scroll-behavior:smooth; }
+body { background:var(--black); color:var(--text); font-family:'Barlow',sans-serif; font-weight:300; overflow-x:hidden; }
+body::after { content:''; position:fixed; inset:0; background:url("data:image/svg+xml,%3Csvg viewBox='0 0 512 512' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.75' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.03'/%3E%3C/svg%3E"); pointer-events:none; z-index:9999; }
+
+/* NAV */
+nav { position:fixed; top:0; left:0; right:0; z-index:500; display:flex; align-items:center; justify-content:space-between; padding:0 48px; height:70px; background:rgba(8,8,8,0.94); backdrop-filter:blur(24px); border-bottom:1px solid var(--border); }
+.logo { cursor:pointer; display:flex; flex-direction:column; line-height:1; }
+.logo-tch { font-family:'Barlow Condensed',sans-serif; font-weight:900; font-size:26px; letter-spacing:8px; color:var(--accent); }
+.logo-sub { font-family:'DM Mono',monospace; font-size:8px; letter-spacing:3.5px; color:var(--muted); text-transform:uppercase; }
+.nav-center { display:flex; list-style:none; }
+.nav-center li a { display:block; padding:0 18px; height:70px; line-height:70px; color:var(--muted); text-decoration:none; font-size:12px; letter-spacing:1.5px; text-transform:uppercase; font-weight:500; transition:color 0.2s; position:relative; }
+.nav-center li a::after { content:''; position:absolute; bottom:0; left:18px; right:18px; height:2px; background:var(--accent); transform:scaleX(0); transition:transform 0.2s; }
+.nav-center li a:hover { color:var(--text); }
+.nav-center li a:hover::after, .nav-center li a.active::after { transform:scaleX(1); }
+.nav-center li a.active { color:var(--text); }
+.nav-right { display:flex; align-items:center; gap:12px; }
+.btn-nav { padding:10px 22px; background:var(--accent); color:var(--black); border:none; border-radius:3px; font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:14px; letter-spacing:2px; text-transform:uppercase; cursor:pointer; transition:all 0.2s; }
+.btn-nav:hover { background:var(--accent-light); }
+.btn-nav-outline { padding:9px 18px; background:transparent; color:var(--muted); border:1px solid var(--border); border-radius:3px; font-family:'Barlow Condensed',sans-serif; font-weight:600; font-size:13px; letter-spacing:1.5px; text-transform:uppercase; cursor:pointer; transition:all 0.2s; }
+.btn-nav-outline:hover { border-color:var(--accent); color:var(--accent); }
+
+/* Admin badge */
+#admin-badge { display:none; align-items:center; gap:8px; background:rgba(201,170,113,0.1); border:1px solid rgba(201,170,113,0.3); border-radius:20px; padding:6px 14px; }
+.admin-dot { width:7px; height:7px; border-radius:50%; background:var(--accent); }
+.admin-name { font-family:'DM Mono',monospace; font-size:10px; color:var(--accent); letter-spacing:1px; }
+
+/* PAGES */
+.page { display:none; padding-top:70px; }
+.page.active { display:block; animation:fadeIn 0.3s ease; }
+@keyframes fadeIn { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
+
+/* ===== SHARED ===== */
+.section-eyebrow { font-family:'DM Mono',monospace; font-size:10px; color:var(--accent); letter-spacing:4px; text-transform:uppercase; margin-bottom:16px; }
+.section-title { font-family:'Barlow Condensed',sans-serif; font-weight:800; font-size:clamp(36px,4vw,56px); letter-spacing:1px; text-transform:uppercase; line-height:1; margin-bottom:28px; }
+.section-title span { color:var(--accent); }
+.btn-primary { padding:14px 32px; background:var(--accent); color:var(--black); border:none; border-radius:3px; font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:16px; letter-spacing:2px; text-transform:uppercase; cursor:pointer; transition:all 0.25s; }
+.btn-primary:hover { background:var(--accent-light); transform:translateY(-2px); }
+.btn-secondary { padding:14px 32px; background:transparent; color:var(--text); border:1px solid var(--border); border-radius:3px; font-family:'Barlow Condensed',sans-serif; font-weight:600; font-size:16px; letter-spacing:2px; text-transform:uppercase; cursor:pointer; transition:all 0.25s; }
+.btn-secondary:hover { border-color:var(--accent); color:var(--accent); transform:translateY(-2px); }
+.card { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:28px; }
+.card-lbl { font-family:'DM Mono',monospace; font-size:9px; color:var(--accent); letter-spacing:3px; text-transform:uppercase; margin-bottom:20px; padding-bottom:16px; border-bottom:1px solid var(--border); display:flex; align-items:center; gap:10px; }
+.step-num { width:22px; height:22px; border-radius:50%; background:var(--accent); color:var(--black); display:flex; align-items:center; justify-content:center; font-size:10px; font-weight:700; flex-shrink:0; }
+.fg { margin-bottom:14px; }
+.fg label { display:block; font-family:'DM Mono',monospace; font-size:10px; color:var(--muted); letter-spacing:2px; text-transform:uppercase; margin-bottom:6px; }
+.fg input, .fg select, .fg textarea { width:100%; padding:11px 14px; background:var(--dark); border:1px solid var(--border); border-radius:4px; color:var(--text); font-family:'Barlow',sans-serif; font-size:14px; outline:none; transition:border-color 0.2s; }
+.fg input:focus, .fg select:focus, .fg textarea:focus { border-color:var(--accent); }
+.fg input::placeholder, .fg textarea::placeholder { color:var(--muted); }
+.fg select option { background:var(--dark); }
+
+/* ===== HOME ===== */
+.hero { min-height:calc(100vh - 70px); display:grid; grid-template-columns:1fr 1fr; position:relative; overflow:hidden; }
+.hero-left { display:flex; flex-direction:column; justify-content:center; padding:80px 48px 80px 60px; position:relative; z-index:2; }
+.hero-eyebrow { font-family:'DM Mono',monospace; font-size:10px; color:var(--accent); letter-spacing:4px; text-transform:uppercase; margin-bottom:20px; display:flex; align-items:center; gap:12px; }
+.hero-eyebrow::before { content:''; width:32px; height:1px; background:var(--accent); }
+.hero-title { font-family:'Barlow Condensed',sans-serif; font-weight:900; font-size:clamp(60px,7vw,96px); line-height:0.9; letter-spacing:2px; text-transform:uppercase; margin-bottom:28px; }
+.hero-title .gold { color:var(--accent); }
+.hero-title .outline { -webkit-text-stroke:1px var(--text); color:transparent; }
+.hero-desc { font-size:16px; line-height:1.8; color:var(--muted); max-width:420px; margin-bottom:40px; }
+.hero-desc strong { color:var(--text); font-weight:500; }
+.hero-btns { display:flex; gap:14px; flex-wrap:wrap; }
+.hero-right { position:relative; overflow:hidden; }
+.hero-visual { width:100%; height:100%; background:linear-gradient(135deg,#181510 0%,#0d0d0d 50%,#121510 100%); display:flex; align-items:center; justify-content:center; position:relative; }
+.hero-visual-lines { position:absolute; inset:0; background-image:repeating-linear-gradient(0deg,transparent,transparent 79px,rgba(255,255,255,0.025) 80px),repeating-linear-gradient(90deg,transparent,transparent 79px,rgba(255,255,255,0.015) 80px); }
+.hero-visual-glow { position:absolute; inset:0; background:radial-gradient(ellipse 60% 60% at 60% 50%,rgba(201,170,113,0.09) 0%,transparent 70%); }
+.hero-big-text { font-family:'Barlow Condensed',sans-serif; font-weight:900; font-size:180px; letter-spacing:-4px; text-transform:uppercase; color:rgba(255,255,255,0.03); position:absolute; white-space:nowrap; user-select:none; }
+.hero-gradient { position:absolute; inset:0; background:linear-gradient(to right,var(--black) 0%,transparent 30%); }
+.hero-badge { position:absolute; bottom:40px; left:40px; background:rgba(201,170,113,0.1); border:1px solid rgba(201,170,113,0.3); border-radius:4px; padding:12px 20px; display:flex; align-items:center; gap:10px; }
+.badge-dot { width:8px; height:8px; border-radius:50%; background:var(--accent); animation:pulse 2s infinite; }
+@keyframes pulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:0.5;transform:scale(1.3)} }
+.badge-text { font-family:'DM Mono',monospace; font-size:10px; color:var(--accent); letter-spacing:2px; }
+.stats-bar { display:grid; grid-template-columns:repeat(4,1fr); border-top:1px solid var(--border); border-bottom:1px solid var(--border); }
+.stat-item { padding:32px 40px; text-align:center; border-right:1px solid var(--border); }
+.stat-item:last-child { border-right:none; }
+.stat-num { font-family:'Barlow Condensed',sans-serif; font-weight:900; font-size:48px; letter-spacing:2px; color:var(--accent); line-height:1; }
+.stat-label { font-family:'DM Mono',monospace; font-size:10px; color:var(--muted); letter-spacing:2px; text-transform:uppercase; margin-top:6px; }
+.about-section { padding:100px 60px; display:grid; grid-template-columns:1fr 1fr; gap:80px; align-items:center; max-width:1300px; margin:0 auto; }
+.about-text p { font-size:15px; line-height:1.9; color:var(--muted); margin-bottom:18px; }
+.about-text p strong { color:var(--text); font-weight:500; }
+.values-grid { display:grid; grid-template-columns:1fr 1fr; gap:14px; margin-top:32px; }
+.value-card { background:var(--panel); border:1px solid var(--border); border-radius:6px; padding:20px; transition:border-color 0.2s; }
+.value-card:hover { border-color:rgba(201,170,113,0.3); }
+.value-icon { font-size:22px; margin-bottom:10px; }
+.value-title { font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:16px; letter-spacing:1px; margin-bottom:6px; }
+.value-desc { font-size:13px; color:var(--muted); line-height:1.5; }
+.about-visual { background:var(--panel); border:1px solid var(--border); border-radius:8px; overflow:hidden; aspect-ratio:4/5; position:relative; display:flex; align-items:center; justify-content:center; }
+.about-visual-inner { font-size:80px; opacity:0.08; }
+.about-visual-overlay { position:absolute; inset:0; background:radial-gradient(ellipse at 50% 40%,rgba(201,170,113,0.08) 0%,transparent 70%); }
+.about-visual-footer { position:absolute; bottom:0; left:0; right:0; padding:24px; background:linear-gradient(to top,rgba(8,8,8,0.95),transparent); }
+.avf-title { font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:22px; letter-spacing:2px; text-transform:uppercase; margin-bottom:4px; }
+.avf-sub { font-size:13px; color:var(--muted); }
+.svc-preview { padding:80px 60px; border-top:1px solid var(--border); max-width:1300px; margin:0 auto; }
+.sec-hdr { display:flex; justify-content:space-between; align-items:flex-end; margin-bottom:48px; }
+.svc-grid4 { display:grid; grid-template-columns:repeat(4,1fr); gap:16px; }
+.svc-card { background:var(--panel); border:1px solid var(--border); border-radius:6px; padding:28px 24px; transition:all 0.25s; cursor:pointer; position:relative; overflow:hidden; }
+.svc-card::before { content:''; position:absolute; bottom:0; left:0; right:0; height:2px; background:var(--accent); transform:scaleX(0); transition:transform 0.25s; transform-origin:left; }
+.svc-card:hover { border-color:rgba(201,170,113,0.2); transform:translateY(-4px); }
+.svc-card:hover::before { transform:scaleX(1); }
+.svc-icon { font-size:28px; margin-bottom:16px; }
+.svc-cat { font-family:'DM Mono',monospace; font-size:9px; color:var(--accent); letter-spacing:3px; text-transform:uppercase; margin-bottom:8px; }
+.svc-name { font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:20px; letter-spacing:1px; text-transform:uppercase; margin-bottom:8px; }
+.svc-desc { font-size:13px; color:var(--muted); line-height:1.6; }
+
+/* ===== SERVICES ===== */
+.services-page { padding:60px 60px 100px; max-width:1300px; margin:0 auto; }
+.page-header { margin-bottom:56px; }
+.page-header h1 { font-family:'Barlow Condensed',sans-serif; font-weight:900; font-size:72px; letter-spacing:3px; text-transform:uppercase; line-height:1; }
+.page-header h1 span { color:var(--accent); }
+.page-header p { color:var(--muted); font-size:15px; margin-top:12px; max-width:560px; line-height:1.7; }
+.pkg-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:24px; margin-bottom:64px; }
+.pkg-card { background:var(--panel); border:1px solid var(--border); border-radius:8px; overflow:hidden; transition:transform 0.25s,border-color 0.25s; position:relative; }
+.pkg-card:hover { transform:translateY(-6px); border-color:rgba(201,170,113,0.3); }
+.pkg-card.featured { border-color:var(--accent); }
+.pkg-badge { position:absolute; top:16px; right:16px; background:var(--accent); color:var(--black); font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:11px; letter-spacing:2px; padding:4px 10px; border-radius:2px; }
+.pkg-hdr { padding:28px 28px 20px; border-bottom:1px solid var(--border); }
+.pkg-name { font-family:'Barlow Condensed',sans-serif; font-weight:900; font-size:32px; letter-spacing:3px; text-transform:uppercase; margin-bottom:4px; color:var(--accent); }
+.pkg-price { font-family:'Barlow Condensed',sans-serif; font-weight:800; font-size:52px; letter-spacing:2px; line-height:1; }
+.pkg-price small { font-size:18px; color:var(--muted); font-weight:400; letter-spacing:0; }
+.pkg-body { padding:28px; }
+.pkg-inc { font-family:'DM Mono',monospace; font-size:9px; color:var(--muted); letter-spacing:3px; text-transform:uppercase; margin-bottom:14px; }
+.pkg-list { list-style:none; }
+.pkg-list li { display:flex; gap:10px; padding:8px 0; border-bottom:1px solid rgba(255,255,255,0.04); font-size:14px; color:var(--muted); }
+.pkg-list li:last-child { border-bottom:none; }
+.pkg-list li::before { content:'✓'; color:var(--accent); font-weight:700; flex-shrink:0; }
+.pkg-foot { padding:0 28px 28px; }
+.btn-pkg { width:100%; padding:14px; background:transparent; color:var(--text); border:1px solid var(--border); border-radius:3px; font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:16px; letter-spacing:2px; text-transform:uppercase; cursor:pointer; transition:all 0.2s; }
+.btn-pkg:hover { border-color:var(--accent); color:var(--accent); }
+.pkg-card.featured .btn-pkg { background:var(--accent); color:var(--black); border-color:var(--accent); }
+.pkg-card.featured .btn-pkg:hover { background:var(--accent-light); }
+.extras-hdr { margin-bottom:28px; }
+.extras-hdr p { color:var(--muted); font-size:14px; margin-top:8px; }
+.extras-grid { display:grid; grid-template-columns:repeat(2,1fr); gap:14px; }
+.extra-row { background:var(--panel); border:1px solid var(--border); border-radius:6px; padding:22px 24px; display:flex; justify-content:space-between; align-items:center; transition:border-color 0.2s; }
+.extra-row:hover { border-color:rgba(201,170,113,0.2); }
+.extra-info { flex:1; }
+.extra-cat { font-family:'DM Mono',monospace; font-size:9px; color:var(--accent); letter-spacing:3px; text-transform:uppercase; margin-bottom:5px; }
+.extra-name { font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:20px; letter-spacing:1px; text-transform:uppercase; margin-bottom:4px; }
+.extra-desc { font-size:13px; color:var(--muted); line-height:1.5; }
+.extra-price { font-family:'Barlow Condensed',sans-serif; font-weight:800; font-size:22px; color:var(--accent); padding-left:24px; white-space:nowrap; }
+.extra-price.or { font-size:12px; color:var(--muted); font-family:'DM Mono',monospace; letter-spacing:1px; font-weight:400; }
+
+/* ===== GALLERY ===== */
+.gallery-page { padding:60px 60px 100px; max-width:1300px; margin:0 auto; }
+.gallery-intro p { font-size:15px; color:var(--muted); line-height:1.8; margin-top:12px; max-width:560px; }
+.filters { display:flex; gap:8px; margin:40px 0 36px; flex-wrap:wrap; }
+.fbtn { padding:8px 20px; background:transparent; color:var(--muted); border:1px solid var(--border); border-radius:2px; font-family:'Barlow Condensed',sans-serif; font-weight:600; font-size:14px; letter-spacing:1.5px; text-transform:uppercase; cursor:pointer; transition:all 0.2s; }
+.fbtn:hover { color:var(--text); border-color:var(--text); }
+.fbtn.active { background:var(--accent); color:var(--black); border-color:var(--accent); }
+.ba-grid { display:grid; grid-template-columns:repeat(2,1fr); gap:24px; }
+.ba-card { background:var(--panel); border:1px solid var(--border); border-radius:8px; overflow:hidden; transition:border-color 0.25s; }
+.ba-card:hover { border-color:rgba(201,170,113,0.3); }
+.ba-imgs { display:grid; grid-template-columns:1fr 1fr; position:relative; }
+.ba-img { aspect-ratio:4/3; display:flex; align-items:center; justify-content:center; position:relative; overflow:hidden; background:#111; }
+.ba-img img { width:100%; height:100%; object-fit:cover; }
+.ba-placeholder { font-size:52px; opacity:0.15; }
+.ba-img.bfr { background:linear-gradient(135deg,#1c1410,#221a0f); }
+.ba-img.aftr { background:linear-gradient(135deg,#0f1a14,#0e1f12); }
+.ba-img.bfr::before { content:''; position:absolute; inset:0; background:radial-gradient(ellipse at 50% 60%,rgba(100,70,30,0.4) 0%,transparent 70%); }
+.ba-img.aftr::before { content:''; position:absolute; inset:0; background:radial-gradient(ellipse at 50% 50%,rgba(201,170,113,0.15) 0%,transparent 70%); }
+.ba-lbl { position:absolute; top:10px; font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:12px; letter-spacing:2px; text-transform:uppercase; padding:4px 12px; border-radius:2px; z-index:2; }
+.ba-lbl.b { left:10px; background:rgba(0,0,0,0.7); color:var(--muted); }
+.ba-lbl.a { right:10px; background:rgba(201,170,113,0.9); color:var(--black); }
+.ba-div { position:absolute; top:0; bottom:0; left:50%; width:2px; background:var(--accent); z-index:5; }
+.ba-div::after { content:'◆'; position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); color:var(--accent); font-size:12px; background:var(--panel); padding:4px; }
+.ba-info { padding:18px 22px; border-top:1px solid var(--border); }
+.ba-svc { font-family:'DM Mono',monospace; font-size:9px; color:var(--accent); letter-spacing:3px; text-transform:uppercase; margin-bottom:5px; }
+.ba-car-name { font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:19px; letter-spacing:1px; text-transform:uppercase; margin-bottom:4px; }
+.ba-desc { font-size:13px; color:var(--muted); }
+
+/* ADMIN UPLOAD */
+.admin-upload-section { margin-top:48px; }
+.upload-toggle { display:flex; align-items:center; gap:12px; margin-bottom:24px; }
+.upload-toggle h3 { font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:24px; letter-spacing:2px; text-transform:uppercase; }
+.upload-panel { background:var(--panel); border:1px solid rgba(201,170,113,0.3); border-radius:8px; padding:32px; display:none; }
+.upload-panel.open { display:block; }
+.upload-drop-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; margin-bottom:20px; }
+.upload-drop { border:2px dashed var(--border); border-radius:6px; padding:32px; text-align:center; cursor:pointer; transition:all 0.2s; position:relative; aspect-ratio:4/3; display:flex; flex-direction:column; align-items:center; justify-content:center; }
+.upload-drop:hover, .upload-drop.dragover { border-color:var(--accent); background:rgba(201,170,113,0.05); }
+.upload-drop input[type=file] { position:absolute; inset:0; opacity:0; cursor:pointer; }
+.upload-drop-icon { font-size:36px; margin-bottom:8px; }
+.upload-drop-label { font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:18px; letter-spacing:1px; margin-bottom:4px; }
+.upload-drop-sub { font-size:12px; color:var(--muted); }
+.upload-preview { width:100%; height:100%; object-fit:cover; position:absolute; inset:0; border-radius:4px; }
+.upload-drop.has-file .upload-drop-icon,
+.upload-drop.has-file .upload-drop-label,
+.upload-drop.has-file .upload-drop-sub { display:none; }
+.upload-meta { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:20px; }
+.btn-upload { width:100%; padding:14px; background:var(--accent); color:var(--black); border:none; border-radius:4px; font-family:'Barlow Condensed',sans-serif; font-weight:900; font-size:18px; letter-spacing:3px; text-transform:uppercase; cursor:pointer; transition:all 0.2s; }
+.btn-upload:hover { background:var(--accent-light); }
+.btn-upload:disabled { opacity:0.4; cursor:not-allowed; }
+.upload-progress { display:none; margin-top:16px; }
+.progress-bar { height:4px; background:var(--border); border-radius:2px; overflow:hidden; }
+.progress-fill { height:100%; background:var(--accent); width:0%; transition:width 0.3s; }
+
+/* Admin CTA for non-logged in */
+.gallery-admin-cta { margin-top:40px; background:var(--panel); border:1px dashed var(--border); border-radius:8px; padding:48px; text-align:center; }
+.gallery-admin-cta-icon { font-size:36px; margin-bottom:12px; }
+.gallery-admin-cta-title { font-family:'Barlow Condensed',sans-serif; font-weight:700; font-size:22px; letter-spacing:1px; margin-bottom:8px; }
+.gallery-admin-cta p { color:var(--muted); font-size:14px; line-height:1.6; margin-bottom:20px; }
+
+/* ===== BOOKING ===== */
+.booking-page { padding:60px 60px 100px; max-width:1300px; margin:0 auto; }
+.booking-layout { display:grid; grid-template-columns:1fr 380px; gap:32px; margin-top:48px; }
+.ps-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-bottom:8px; }
+.ps-btn { border:1px solid var(--border); border-radius:6px; padding:16px; cursor:pointer; transition:all 0.2s; text-align:center; background:transparent; }
+.ps-btn:hover, .ps-btn.sel { border-color:var(--accent); background:rgba(201,170,113,0.06); }
+.ps-name { font-family:'Barlow Condensed',sans-serif; font-weight:800; font-size:20px; letter-spacing:2px; color:var(--accent); }
+.ps-price { font-size:18px; font-family:'Barlow Condensed',sans-serif; font-weight:700; color:var(--text); margin-top:2px; }
+.ps-tag { font-size:11px; color:var(--muted); margin-top:4px; }
+.team-pills { display:flex; gap:8px; flex-wrap:wrap; }
+.team-pill { padding:8px 18px; border:1px solid var(--border); border-radius:20px; background:transparent; color:var(--muted); cursor:pointer; font-family:'Barlow',sans-serif; font-size:13px; font-weight:500; transition:all 0.2s; }
+.team-pill:hover { border-color:var(--accent); color:var(--text); }
+.team-pill.sel { border-color:var(--accent); color:var(--accent); background:rgba(201,170,113,0.1); }
+.cal-hdr { display:flex; justify-content:space-between; align-items:center; margin-bottom:16px; }
+.cal-nav { background:none; border:1px solid var(--border); color:var(--text); width:32px; height:32px; border-radius:4px; cursor:pointer; font-size:16px; display:flex; align-items:center; justify-content:center; transition:all 0.2s; }
+.cal-nav:hover { border-color:var(--accent); color:var(--accent); }
+.cal-month { font-family:'Barlow Condensed',sans-serif; font-weight:600; font-size:16px; letter-spacing:2px; text-transform:uppercase; }
+.cal-grid { display:grid; grid-template-columns:repeat(7,1fr); gap:4px; }
+.cal-dl { text-align:center; font-family:'DM Mono',monospace; font-size:10px; color:var(--muted); padding:6px 2px; }
+.cal-d { text-align:center; padding:8px 2px; border-radius:4px; cursor:pointer; font-size:13px; transition:all 0.15s; border:1px solid transparent; }
+.cal-d:hover:not(.past):not(.empty) { background:var(--border); }
+.cal-d.sel { background:var(--accent); color:var(--black); font-weight:700; }
+.cal-d.past { color:var(--border); cursor:default; }
+.cal-d.today { border-color:var(--accent); color:var(--accent); }
+.cal-d.empty { cursor:default; }
+.slots-grid { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; }
+.slot { padding:10px 4px; border:1px solid var(--border); border-radius:4px; text-align:center; cursor:pointer; font-family:'DM Mono',monospace; font-size:12px; transition:all 0.15s; background:transparent; color:var(--text); }
+.slot:hover:not(.taken) { border-color:var(--accent); color:var(--accent); }
+.slot.sel { background:var(--accent); border-color:var(--accent); color:var(--black); font-weight:700; }
+.slot.taken { color:var(--border); cursor:not-allowed; text-decoration:line-through; }
+.sum-sticky { position:sticky; top:90px; }
+.sum-row { display:flex; justify-content:space-between; align-items:center; padding:11px 0; border-bottom:1px solid var(--border); font-size:14px; }
+.sum-row:last-of-type { border-bottom:none; }
+.sum-lbl { color:var(--muted); }
+.sum-val { font-weight:500; }
+.sum-val.price { color:var(--accent); font-family:'Barlow Condensed',sans-serif; font-size:22px; font-weight:800; }
+.gcal-info { display:flex; align-items:center; gap:8px; margin-top:14px; background:rgba(66,133,244,0.08); border:1px solid rgba(66,133,244,0.2); border-radius:4px; padding:10px 14px; }
+.gcal-dot { width:7px; height:7px; border-radius:50%; background:#4285F4; flex-shrink:0; }
+.gcal-txt { font-size:12px; color:#7ab4f7; }
+.stripe-info { display:flex; align-items:center; gap:8px; margin-top:10px; background:rgba(99,91,255,0.08); border:1px solid rgba(99,91,255,0.2); border-radius:4px; padding:10px 14px; }
+.stripe-txt { font-size:12px; color:#a09dff; }
+.btn-book { width:100%; padding:15px; background:var(--accent); color:var(--black); border:none; border-radius:4px; font-family:'Barlow Condensed',sans-serif; font-weight:900; font-size:20px; letter-spacing:3px; text-transform:uppercase; cursor:pointer; transition:all 0.2s; margin-top:20px; }
+.btn-book:hover { background:var(--accent-light); transform:translateY(-1px); }
+.btn-book:disabled { opacity:0.5; cursor:not-allowed; transform:none; }
+
+/* Stripe card element */
+#stripe-card-element { padding:12px 14px; background:var(--dark); border:1px solid var(--border); border-radius:4px; margin-top:16px; transition:border-color 0.2s; }
+#stripe-card-element.StripeElement--focus { border-color:var(--accent); }
+#stripe-error { color:var(--red); font-size:13px; margin-top:8px; display:none; }
+
+/* ===== ADMIN DASHBOARD ===== */
+.admin-page { padding:60px 60px 100px; max-width:1300px; margin:0 auto; }
+.admin-stats { display:grid; grid-template-columns:repeat(4,1fr); gap:16px; margin-bottom:32px; }
+.admin-stat { background:var(--panel); border:1px solid var(--border); border-radius:8px; padding:20px; }
+.admin-stat-label { font-family:'DM Mono',monospace; font-size:9px; color:var(--muted); letter-spacing:2px; text-transform:uppercase; margin-bottom:8px; }
+.admin-stat-value { font-family:'Barlow Condensed',sans-serif; font-weight:900; font-size:36px; color:var(--accent); }
+.bookings-table { background:var(--panel); border:1px solid var(--border); border-radius:8px; overflow:hidden; }
+.t-head { display:grid; grid-template-columns:2fr 1.5fr 1fr 1fr 1fr 80px; padding:12px 20px; background:var(--dark); border-bottom:1px solid var(--border); font-family:'DM Mono',monospace; font-size:10px; color:var(--muted); letter-spacing:1.5px; text-transform:uppercase; }
+.t-row { display:grid; grid-template-columns:2fr 1.5fr 1fr 1fr 1fr 80px; padding:16px 20px; border-bottom:1px solid var(--border); font-size:14px; align-items:center; transition:background 0.15s; }
+.t-row:hover { background:rgba(255,255,255,0.02); }
+.t-row:last-child { border-bottom:none; }
+.status-badge { padding:4px 10px; border-radius:20px; font-size:11px; font-family:'DM Mono',monospace; }
+.s-pending { background:rgba(201,170,113,0.15); color:var(--accent); }
+.s-confirmed { background:rgba(76,175,125,0.15); color:var(--green); }
+.s-cancelled { background:rgba(224,82,82,0.15); color:var(--red); }
+
+/* SUCCESS */
+.success-ov { display:none; position:fixed; inset:0; background:rgba(8,8,8,0.92); z-index:800; align-items:center; justify-content:center; backdrop-filter:blur(10px); }
+.success-ov.show { display:flex; }
+.success-box { background:var(--panel); border:1px solid var(--accent); border-radius:12px; padding:56px 48px; text-align:center; max-width:440px; animation:popIn 0.4s cubic-bezier(0.175,0.885,0.32,1.275); }
+@keyframes popIn { from{transform:scale(0.8);opacity:0} to{transform:scale(1);opacity:1} }
+.success-emoji { font-size:64px; margin-bottom:20px; }
+.success-box h2 { font-family:'Barlow Condensed',sans-serif; font-weight:900; font-size:40px; letter-spacing:3px; color:var(--accent); margin-bottom:14px; }
+.success-box p { color:var(--muted); font-size:15px; line-height:1.7; margin-bottom:28px; }
+
+/* TOAST */
+.toast { position:fixed; bottom:32px; right:32px; background:var(--panel); border:1px solid var(--accent); border-radius:8px; padding:16px 24px; z-index:9000; display:none; align-items:center; gap:12px; animation:slideIn 0.3s ease; }
+.toast.show { display:flex; }
+@keyframes slideIn { from{transform:translateY(20px);opacity:0} to{transform:translateY(0);opacity:1} }
+.toast-icon { font-size:20px; }
+.toast-msg { font-size:14px; }
+
+/* FOOTER */
+footer { border-top:1px solid var(--border); padding:40px 60px; display:flex; justify-content:space-between; align-items:center; }
+.footer-logo .logo-tch { font-size:20px; }
+.footer-info { font-size:13px; color:var(--muted); text-align:center; line-height:1.7; }
+.footer-social { display:flex; gap:12px; }
+.social-btn { width:36px; height:36px; border:1px solid var(--border); border-radius:4px; display:flex; align-items:center; justify-content:center; font-size:16px; cursor:pointer; transition:border-color 0.2s; text-decoration:none; }
+.social-btn:hover { border-color:var(--accent); }
+
+@media(max-width:900px) {
+  nav { padding:0 20px; }
+  .nav-center { display:none; }
+  .hero { grid-template-columns:1fr; }
+  .hero-right { display:none; }
+  .stats-bar { grid-template-columns:1fr 1fr; }
+  .about-section { grid-template-columns:1fr; gap:40px; padding:60px 24px; }
+  .about-visual { display:none; }
+  .services-page,.gallery-page,.booking-page,.admin-page { padding:40px 24px 80px; }
+  .svc-preview { padding:40px 24px; }
+  .pkg-grid { grid-template-columns:1fr; }
+  .extras-grid { grid-template-columns:1fr; }
+  .ba-grid { grid-template-columns:1fr; }
+  .booking-layout { grid-template-columns:1fr; }
+  .ps-grid { grid-template-columns:1fr; }
+  .svc-grid4 { grid-template-columns:1fr 1fr; }
+  .admin-stats { grid-template-columns:1fr 1fr; }
+  .upload-drop-grid { grid-template-columns:1fr; }
+  .upload-meta { grid-template-columns:1fr; }
+  footer { flex-direction:column; gap:20px; text-align:center; padding:32px 24px; }
+}
+</style>
+</head>
+<body>
+
+<!-- NAV -->
+<nav>
+  <div class="logo" onclick="showPage('home')">
+    <div class="logo-tch">TCH</div>
+    <div class="logo-sub">The Car Hub</div>
+  </div>
+  <ul class="nav-center">
+    <li><a href="#" onclick="return showPage('home')" id="nav-home" class="active">Home</a></li>
+    <li><a href="#" onclick="return showPage('services')" id="nav-services">Servizi & Prezzi</a></li>
+    <li><a href="#" onclick="return showPage('gallery')" id="nav-gallery">Galleria</a></li>
+    <li><a href="#" onclick="return showPage('admin')" id="nav-admin" style="display:none">Dashboard</a></li>
+  </ul>
+  <div class="nav-right">
+    <div id="admin-badge">
+      <div class="admin-dot"></div>
+      <span class="admin-name"></span>
+      <button class="btn-nav-outline" onclick="adminLogout()">Esci</button>
+    </div>
+    <button class="btn-nav-outline" id="admin-login-btn" onclick="adminLogin()" style="display:none">Admin</button>
+    <button class="btn-nav" onclick="showPage('booking')">Prenota Ora</button>
+  </div>
+</nav>
+
+<!-- ==================== HOME ==================== -->
+<div id="page-home" class="page active">
+  <section class="hero">
+    <div class="hero-left">
+      <div class="hero-eyebrow">Detailing Professionale · Svizzera</div>
+      <h1 class="hero-title">THE<br><span class="gold">CAR</span><br><span class="outline">HUB</span></h1>
+      <p class="hero-desc">Cura dell'auto ai massimi livelli. Lavaggio a mano, lucidatura, protezioni ceramiche e molto altro. <strong>Ogni veicolo trattato come il nostro.</strong></p>
+      <div class="hero-btns">
+        <button class="btn-primary" onclick="showPage('booking')">Prenota Appuntamento</button>
+        <button class="btn-secondary" onclick="showPage('services')">I Nostri Servizi</button>
+      </div>
+    </div>
+    <div class="hero-right">
+      <div class="hero-visual">
+        <div class="hero-visual-lines"></div>
+        <div class="hero-visual-glow"></div>
+        <div class="hero-big-text">TCH</div>
+        <div class="hero-gradient"></div>
+        <div class="hero-badge">
+          <div class="badge-dot"></div>
+          <div class="badge-text">Google Calendar Sync</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="stats-bar">
+    <div class="stat-item"><div class="stat-num">500+</div><div class="stat-label">Veicoli trattati</div></div>
+    <div class="stat-item"><div class="stat-num">4</div><div class="stat-label">Tecnici esperti</div></div>
+    <div class="stat-item"><div class="stat-num">100%</div><div class="stat-label">Clienti soddisfatti</div></div>
+    <div class="stat-item"><div class="stat-num">3+</div><div class="stat-label">Anni di esperienza</div></div>
+  </div>
+
+  <section class="about-section">
+    <div>
+      <div class="section-eyebrow">// Chi siamo</div>
+      <h2 class="section-title">PASSIONE<br>PER OGNI <span>DETTAGLIO</span></h2>
+      <div class="about-text">
+        <p>TCH – The Car Hub è il tuo centro di riferimento per la cura professionale dell'automobile. Siamo nati dalla passione per i veicoli e dall'ossessione per i risultati.</p>
+        <p>Ogni auto che entra nel nostro centro viene trattata con <strong>prodotti di altissima qualità</strong>, tecniche professionali e la massima cura artigianale.</p>
+        <p>Dalla pulizia di base alla protezione ceramica avanzata, offriamo <strong>soluzioni complete</strong> per mantenere il tuo veicolo in condizioni impeccabili.</p>
+      </div>
+      <div class="values-grid">
+        <div class="value-card"><div class="value-icon">🎯</div><div class="value-title">Precisione</div><div class="value-desc">Ogni centimetro trattato con cura e attenzione.</div></div>
+        <div class="value-card"><div class="value-icon">💎</div><div class="value-title">Qualità</div><div class="value-desc">Solo prodotti premium e tecniche certificate.</div></div>
+        <div class="value-card"><div class="value-icon">🤝</div><div class="value-title">Trasparenza</div><div class="value-desc">Prezzi chiari, consulenza onesta, zero sorprese.</div></div>
+        <div class="value-card"><div class="value-icon">⚡</div><div class="value-title">Efficienza</div><div class="value-desc">Rispettiamo i tempi e consegniamo quanto promesso.</div></div>
+      </div>
+    </div>
+    <div class="about-visual">
+      <div class="about-visual-inner">🚗</div>
+      <div class="about-visual-overlay"></div>
+      <div class="about-visual-footer">
+        <div class="avf-title">The Car Hub</div>
+        <div class="avf-sub">Detailing professionale · Svizzera</div>
+      </div>
+    </div>
+  </section>
+
+  <section class="svc-preview">
+    <div class="sec-hdr">
+      <div>
+        <div class="section-eyebrow">// Cosa facciamo</div>
+        <h2 class="section-title" style="font-size:clamp(30px,3.5vw,48px)">I NOSTRI <span>SERVIZI</span></h2>
+      </div>
+      <button class="btn-secondary" onclick="showPage('services')">Tutti i prezzi</button>
+    </div>
+    <div class="svc-grid4">
+      <div class="svc-card"><div class="svc-icon">🫧</div><div class="svc-cat">Lavaggio</div><div class="svc-name">Lavaggio Manuale</div><div class="svc-desc">Pulizia esterna a mano con prodotti neutri anti-graffio, cerchi e vetri.</div></div>
+      <div class="svc-card"><div class="svc-icon">✨</div><div class="svc-cat">Lucidatura</div><div class="svc-name">Polish & Correzione</div><div class="svc-desc">Eliminazione micro-graffi e ripristino della brillantezza originale.</div></div>
+      <div class="svc-card"><div class="svc-icon">🛡️</div><div class="svc-cat">Protezione</div><div class="svc-name">Ceramic Coating</div><div class="svc-desc">Protezione nanotecnologica duratura per la carrozzeria.</div></div>
+      <div class="svc-card"><div class="svc-icon">🪑</div><div class="svc-cat">Interni</div><div class="svc-name">Pulizia Interni</div><div class="svc-desc">Trattamento completo pelle, tessuti, tappeti con vapore professionale.</div></div>
+    </div>
+  </section>
+
+  <footer>
+    <div class="footer-logo"><div class="logo-tch">TCH</div><div class="logo-sub">The Car Hub</div></div>
+    <div class="footer-info">© 2025 The Car Hub · Svizzera<br><span style="font-size:12px"><a href="/cdn-cgi/l/email-protection" class="__cf_email__" data-cfemail="234a4d454c63574b464042514b56410d404b">[email&#160;protected]</a> · +41 XX XXX XX XX</span></div>
+    <div class="footer-social">
+      <a class="social-btn" href="#">📸</a>
+      <a class="social-btn" href="#">📘</a>
+      <a class="social-btn" href="#">💬</a>
+    </div>
+  </footer>
+</div>
+
+<!-- ==================== SERVICES ==================== -->
+<div id="page-services" class="page">
+  <div class="services-page">
+    <div class="page-header">
+      <div class="section-eyebrow">// Servizi & Prezzi</div>
+      <h1>LISTA <span>PREZZI</span></h1>
+      <p>Scegli il pacchetto adatto al tuo veicolo. Per lucidatura, ceramic coating e servizi avanzati, forniamo sempre un preventivo personalizzato gratuito.</p>
+    </div>
+    <div class="pkg-grid">
+      <div class="pkg-card">
+        <div class="pkg-hdr"><div class="pkg-name">Basic</div><div class="pkg-price">CHF 65<small> / auto</small></div></div>
+        <div class="pkg-body"><div class="pkg-inc">Include</div><ul class="pkg-list"><li>Lavaggio esterno manuale</li><li>Cerchi e pneumatici</li><li>Pulizia vetri interno/esterno</li><li>Aspirazione abitacolo</li><li>Pulizia plancia e comandi</li><li>Profumatore auto</li><li>Guarnizioni portiere</li></ul></div>
+        <div class="pkg-foot"><button class="btn-pkg" onclick="showPage('booking');selectPkgDirect('Basic','CHF 65','basic')">Prenota Basic</button></div>
+      </div>
+      <div class="pkg-card featured">
+        <div class="pkg-badge">Più richiesto</div>
+        <div class="pkg-hdr"><div class="pkg-name">Premium</div><div class="pkg-price">CHF 149<small> / auto</small></div></div>
+        <div class="pkg-body"><div class="pkg-inc">Tutto il Basic +</div><ul class="pkg-list"><li>Pulizia interna completa</li><li>Pulizia a vapore</li><li>Tappeti aspirati e lavati</li><li>Trattamento plastiche</li><li>Profumatore premium</li></ul></div>
+        <div class="pkg-foot"><button class="btn-pkg" onclick="showPage('booking');selectPkgDirect('Premium','CHF 149','premium')">Prenota Premium</button></div>
+      </div>
+      <div class="pkg-card">
+        <div class="pkg-hdr"><div class="pkg-name">Deluxe</div><div class="pkg-price">CHF 259<small> / auto</small></div></div>
+        <div class="pkg-body"><div class="pkg-inc">Tutto il Premium +</div><ul class="pkg-list"><li>Pulizia pelle / sedili in stoffa</li><li>Detailing motore</li><li>Cera / Sealant carrozzeria</li><li>Protezione vetri rain repellent</li><li>Ozonizzazione (+CHF 60)</li></ul></div>
+        <div class="pkg-foot"><button class="btn-pkg" onclick="showPage('booking');selectPkgDirect('Deluxe','CHF 259','deluxe')">Prenota Deluxe</button></div>
+      </div>
+    </div>
+    <div class="extras-hdr">
+      <div class="section-eyebrow">// Servizi su preventivo</div>
+      <h2 class="section-title" style="font-size:clamp(28px,3vw,44px)">LUCIDATURA <span>& PROTEZIONI</span></h2>
+      <p>Il prezzo varia in base allo stato, colore e dimensioni del veicolo.</p>
+    </div>
+    <div class="extras-grid">
+      <div class="extra-row"><div class="extra-info"><div class="extra-cat">// Lucidatura</div><div class="extra-name">Polish / Lucidatura Carrozzeria</div><div class="extra-desc">Eliminazione micro-graffi, ripristino colore e brillantezza.</div></div><div class="extra-price or">Su richiesta</div></div>
+      <div class="extra-row"><div class="extra-info"><div class="extra-cat">// Lucidatura</div><div class="extra-name">Correzione Verniciatura 1-Step</div><div class="extra-desc">Correzione graffi superficiali e opacizzazioni lievi.</div></div><div class="extra-price or">Su richiesta</div></div>
+      <div class="extra-row"><div class="extra-info"><div class="extra-cat">// Lucidatura</div><div class="extra-name">Correzione Verniciatura 2-3 Step</div><div class="extra-desc">Correzione professionale per danni severi alla vernice.</div></div><div class="extra-price or">Su richiesta</div></div>
+      <div class="extra-row"><div class="extra-info"><div class="extra-cat">// Lucidatura</div><div class="extra-name">Restauro Fari Ingialliti</div><div class="extra-desc">Lucidatura e protezione fari per massima visibilità.</div></div><div class="extra-price or">Su richiesta</div></div>
+      <div class="extra-row"><div class="extra-info"><div class="extra-cat">// Protezione</div><div class="extra-name">Ceramic Coating</div><div class="extra-desc">Protezione nanotecnologica a lungo termine per la carrozzeria.</div></div><div class="extra-price or">Su richiesta</div></div>
+      <div class="extra-row"><div class="extra-info"><div class="extra-cat">// Protezione</div><div class="extra-name">Protezione Vetri Rain Repellent</div><div class="extra-desc">Trattamento idrorepellente per guida sicura sotto la pioggia.</div></div><div class="extra-price or">Su richiesta</div></div>
+      <div class="extra-row"><div class="extra-info"><div class="extra-cat">// Interni</div><div class="extra-name">Ozonizzazione / Sanificazione</div><div class="extra-desc">Elimina odori, batteri e allergeni dall'abitacolo.</div></div><div class="extra-price or">Su richiesta</div></div>
+      <div class="extra-row"><div class="extra-info"><div class="extra-cat">// Interni</div><div class="extra-name">Restauro Plastiche</div><div class="extra-desc">Ripristino e protezione di plastiche interne e specchietti.</div></div><div class="extra-price or">Su richiesta</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== GALLERY ==================== -->
+<div id="page-gallery" class="page">
+  <div class="gallery-page">
+    <div class="page-header">
+      <div class="section-eyebrow">// Prima & Dopo</div>
+      <h1>LA NOSTRA <span>GALLERIA</span></h1>
+      <p>I risultati parlano da soli. Ogni auto che passa dalle nostre mani viene trasformata.</p>
+    </div>
+    <div class="filters">
+      <button class="fbtn active" onclick="filterGal('all',this)">Tutti</button>
+      <button class="fbtn" onclick="filterGal('lavaggio',this)">Lavaggio</button>
+      <button class="fbtn" onclick="filterGal('lucidatura',this)">Lucidatura</button>
+      <button class="fbtn" onclick="filterGal('interni',this)">Interni</button>
+      <button class="fbtn" onclick="filterGal('ceramic',this)">Ceramic</button>
+    </div>
+    <div class="ba-grid" id="ba-grid"></div>
+
+    <!-- ADMIN UPLOAD SECTION -->
+    <div class="admin-upload-section" id="admin-upload-section" style="display:none">
+      <div class="upload-toggle">
+        <h3>📸 Carica Nuove Foto</h3>
+        <button class="btn-secondary" style="padding:8px 16px;font-size:14px" onclick="toggleUploadPanel()">+ Aggiungi</button>
+      </div>
+      <div class="upload-panel" id="upload-panel">
+        <div class="upload-drop-grid">
+          <div>
+            <p style="font-family:'DM Mono',monospace;font-size:10px;color:var(--accent);letter-spacing:3px;margin-bottom:10px">PRIMA</p>
+            <div class="upload-drop" id="drop-before">
+              <input type="file" accept="image/*" onchange="previewFile(this,'before')" id="file-before">
+              <div class="upload-drop-icon">📷</div>
+              <div class="upload-drop-label">Foto Prima</div>
+              <div class="upload-drop-sub">JPG, PNG — max 10MB</div>
+            </div>
+          </div>
+          <div>
+            <p style="font-family:'DM Mono',monospace;font-size:10px;color:var(--accent);letter-spacing:3px;margin-bottom:10px">DOPO</p>
+            <div class="upload-drop" id="drop-after">
+              <input type="file" accept="image/*" onchange="previewFile(this,'after')" id="file-after">
+              <div class="upload-drop-icon">✨</div>
+              <div class="upload-drop-label">Foto Dopo</div>
+              <div class="upload-drop-sub">JPG, PNG — max 10MB</div>
+            </div>
+          </div>
+        </div>
+        <div class="upload-meta">
+          <div class="fg"><label>Auto (es. BMW X3 · Nero)</label><input type="text" id="u-car" placeholder="BMW X3 · Nero Metallizzato"></div>
+          <div class="fg">
+            <label>Categoria</label>
+            <select id="u-category">
+              <option value="lavaggio">Lavaggio</option>
+              <option value="lucidatura">Lucidatura</option>
+              <option value="interni">Interni</option>
+              <option value="ceramic">Ceramic</option>
+            </select>
+          </div>
+          <div class="fg"><label>Servizio eseguito</label><input type="text" id="u-service" placeholder="Pacchetto Premium · Lavaggio completo"></div>
+          <div class="fg"><label>Descrizione breve</label><input type="text" id="u-desc" placeholder="Lavaggio manuale + cerchi + interni + vapore"></div>
+        </div>
+        <button class="btn-upload" id="upload-btn" onclick="uploadPhotoPair()">📤 CARICA FOTO</button>
+        <div class="upload-progress" id="upload-progress">
+          <p style="font-size:13px;color:var(--muted);margin-bottom:8px">Caricamento in corso...</p>
+          <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- NON-ADMIN CTA -->
+    <div class="gallery-admin-cta" id="gallery-login-cta" style="display:none">
+      <div class="gallery-admin-cta-icon">🔒</div>
+      <div class="gallery-admin-cta-title">Sei il proprietario?</div>
+      <p>Accedi con Google per caricare le tue foto prima/dopo e gestire la galleria.</p>
+      <button class="btn-primary" onclick="adminLogin()">Accedi come Admin</button>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== BOOKING ==================== -->
+<div id="page-booking" class="page">
+  <div class="booking-page">
+    <div class="page-header">
+      <div class="section-eyebrow">// Prenotazione Online</div>
+      <h1>PRENOTA IL TUO <span>APPUNTAMENTO</span></h1>
+    </div>
+    <div class="booking-layout">
+      <div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-lbl"><span class="step-num">1</span>Seleziona pacchetto</div>
+          <div class="ps-grid">
+            <button class="ps-btn sel" id="ps-basic" onclick="selectPkgBtn('Basic','CHF 65','basic',65)"><div class="ps-name">BASIC</div><div class="ps-price">CHF 65</div><div class="ps-tag">Lavaggio + Interni base</div></button>
+            <button class="ps-btn" id="ps-premium" onclick="selectPkgBtn('Premium','CHF 149','premium',149)"><div class="ps-name">PREMIUM</div><div class="ps-price">CHF 149</div><div class="ps-tag">+ Vapore + Tappeti</div></button>
+            <button class="ps-btn" id="ps-deluxe" onclick="selectPkgBtn('Deluxe','CHF 259','deluxe',259)"><div class="ps-name">DELUXE</div><div class="ps-price">CHF 259</div><div class="ps-tag">+ Pelle + Motore + Cera</div></button>
+          </div>
+        </div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-lbl"><span class="step-num">2</span>Scegli il tecnico</div>
+          <div class="team-pills">
+            <button class="team-pill sel" onclick="selTech(this)">Qualsiasi</button>
+            <button class="team-pill" onclick="selTech(this)">Marco R.</button>
+            <button class="team-pill" onclick="selTech(this)">Luca B.</button>
+            <button class="team-pill" onclick="selTech(this)">Andrea M.</button>
+            <button class="team-pill" onclick="selTech(this)">Sofia T.</button>
+          </div>
+        </div>
+        <div class="card" style="margin-bottom:16px">
+          <div class="card-lbl"><span class="step-num">3</span>Seleziona data</div>
+          <div class="cal-hdr">
+            <button class="cal-nav" onclick="changeMonth(-1)">‹</button>
+            <div class="cal-month" id="cal-lbl"></div>
+            <button class="cal-nav" onclick="changeMonth(1)">›</button>
+          </div>
+          <div class="cal-grid" id="cal-grid"></div>
+        </div>
+        <div class="card">
+          <div class="card-lbl"><span class="step-num">4</span>Scegli orario</div>
+          <div class="slots-grid" id="slots-grid"></div>
+        </div>
+      </div>
+
+      <div class="sum-sticky">
+        <div class="card">
+          <div class="card-lbl">Riepilogo prenotazione</div>
+          <div class="sum-row"><span class="sum-lbl">Pacchetto</span><span class="sum-val" id="s-pkg">Basic</span></div>
+          <div class="sum-row"><span class="sum-lbl">Tecnico</span><span class="sum-val" id="s-tech">Qualsiasi</span></div>
+          <div class="sum-row"><span class="sum-lbl">Data</span><span class="sum-val" id="s-date">—</span></div>
+          <div class="sum-row"><span class="sum-lbl">Orario</span><span class="sum-val" id="s-time">—</span></div>
+          <div class="sum-row"><span class="sum-lbl">Totale</span><span class="sum-val price" id="s-price">CHF 65</span></div>
+
+          <div style="margin-top:20px">
+            <div class="card-lbl" style="margin-bottom:14px">I tuoi dati</div>
+            <div class="fg"><label>Nome e Cognome</label><input type="text" id="f-name" placeholder="Mario Rossi"></div>
+            <div class="fg"><label>Telefono</label><input type="tel" id="f-phone" placeholder="+41 79 000 00 00"></div>
+            <div class="fg"><label>Email</label><input type="email" id="f-email" placeholder="mario@email.com"></div>
+            <div class="fg"><label>Auto (targa / modello)</label><input type="text" id="f-car" placeholder="ZH 123456 · BMW X3"></div>
+          </div>
+
+          <div style="margin-top:20px">
+            <div class="card-lbl" style="margin-bottom:14px">💳 Pagamento</div>
+            <div id="stripe-card-element"></div>
+            <div id="stripe-error"></div>
+          </div>
+
+          <button class="btn-book" id="book-btn" onclick="submitBooking()">CONFERMA & PAGA →</button>
+
+          <div class="gcal-info"><div class="gcal-dot"></div><div class="gcal-txt">Sincronizzato con Google Calendar</div></div>
+          <div class="stripe-info"><span>🔒</span><div class="stripe-txt">Pagamento sicuro via Stripe</div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ==================== ADMIN DASHBOARD ==================== -->
+<div id="page-admin" class="page">
+  <div class="admin-page">
+    <div class="page-header">
+      <div class="section-eyebrow">// Dashboard Admin</div>
+      <h1>GESTIONE <span>PRENOTAZIONI</span></h1>
+    </div>
+    <div class="admin-stats">
+      <div class="admin-stat"><div class="admin-stat-label">Oggi</div><div class="admin-stat-value" id="stat-today">—</div></div>
+      <div class="admin-stat"><div class="admin-stat-label">Questa settimana</div><div class="admin-stat-value" id="stat-week">—</div></div>
+      <div class="admin-stat"><div class="admin-stat-label">Totale prenotazioni</div><div class="admin-stat-value" id="stat-total">—</div></div>
+      <div class="admin-stat"><div class="admin-stat-label">In attesa</div><div class="admin-stat-value" id="stat-pending">—</div></div>
+    </div>
+    <div class="bookings-table">
+      <div class="t-head">
+        <span>CLIENTE</span><span>SERVIZIO</span><span>TECNICO</span><span>DATA/ORA</span><span>STATUS</span><span></span>
+      </div>
+      <div id="bookings-list"><div style="padding:32px;text-align:center;color:var(--muted)">Caricamento prenotazioni...</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- SUCCESS -->
+<div class="success-ov" id="success-ov">
+  <div class="success-box">
+    <div class="success-emoji">🚗✨</div>
+    <h2>PRENOTATO!</h2>
+    <p>Il tuo appuntamento è confermato. Riceverai una conferma via email e sarà sincronizzato con il nostro Google Calendar.</p>
+    <button class="btn-primary" onclick="closeSuccess()">Torna alla Home</button>
+  </div>
+</div>
+
+<!-- TOAST -->
+<div class="toast" id="toast">
+  <span class="toast-icon" id="toast-icon">✅</span>
+  <span class="toast-msg" id="toast-msg">Operazione completata</span>
+</div>
+
+<script data-cfasync="false" src="/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js"></script><script>
+// ============================================================
+// 🔧 CONFIGURAZIONE — Sostituisci con i tuoi valori reali
+// ============================================================
+const CONFIG = {
+  // Stripe publishable key (da dashboard.stripe.com)
+  STRIPE_PK: "pk_test_51T6EL5QmKuf9F0Z6vZ6vpZuLwxLsMA8Fy6pvSukP8Zmn9a3qAXvVGeOX2uFGc1tbG3oyOevkz3Jdh7AIvUKFw5PW00UcU4ObM6",
+
+  // EmailJS (da emailjs.com)
+  EMAILJS_SERVICE_ID: "service_r63dwgc",
+  EMAILJS_TEMPLATE_ID: "template_uumte3d",
+  EMAILJS_PUBLIC_KEY: "yEZVZObL4VwkOersg",
+
+  // Google Calendar API
+  GCAL_API_KEY: "YOUR_GOOGLE_API_KEY",
+  GCAL_CALENDAR_ID: "primary", // o l'ID del tuo calendario
+};
+
+// Init EmailJS
+emailjs.init(CONFIG.EMAILJS_PUBLIC_KEY);
+
+// Init Stripe
+let stripe, stripeElements, cardElement;
+function initStripe() {
+  if (!stripe && CONFIG.STRIPE_PK !== "pk_test_XXXXXXXXXXXXXXXXXXXXXXXX") {
+    stripe = Stripe(CONFIG.STRIPE_PK);
+    stripeElements = stripe.elements({ appearance: { theme: 'night', variables: { colorPrimary: '#C9AA71' } } });
+    cardElement = stripeElements.create('card', { style: { base: { color: '#e6e6e6', fontFamily: 'Barlow, sans-serif', fontSize: '14px' } } });
+    cardElement.mount('#stripe-card-element');
+  }
+}
+
+// ============================================================
+// NAVIGATION
+// ============================================================
+function showPage(id) {
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  document.getElementById('page-'+id).classList.add('active');
+  document.querySelectorAll('.nav-center a').forEach(a => a.classList.remove('active'));
+  const n = document.getElementById('nav-'+id);
+  if (n) n.classList.add('active');
+  window.scrollTo(0,0);
+  if (id === 'booking') initStripe();
+  if (id === 'gallery') updateGalleryUI();
+  return false;
+}
+
+// ============================================================
+// GALLERY UI
+// ============================================================
+function updateGalleryUI() {
+  const isAdmin = !!window._currentUser;
+  const uploadSection = document.getElementById('admin-upload-section');
+  const loginCta = document.getElementById('gallery-login-cta');
+  const adminNavLink = document.getElementById('nav-admin');
+  if (isAdmin) {
+    if (uploadSection) uploadSection.style.display = 'block';
+    if (loginCta) loginCta.style.display = 'none';
+    if (adminNavLink) adminNavLink.style.display = 'block';
+    document.getElementById('admin-login-btn').style.display = 'none';
+  } else {
+    if (uploadSection) uploadSection.style.display = 'none';
+    if (loginCta) loginCta.style.display = 'block';
+    document.getElementById('admin-login-btn').style.display = 'block';
+  }
+}
+
+function renderGallery(items) {
+  const grid = document.getElementById('ba-grid');
+  if (!grid) return;
+
+  if (items.length === 0) {
+    // Placeholder cards when no Firebase data yet
+    const placeholders = [
+      { beforeURL: null, afterURL: null, car: 'BMW Serie 3 · Nero Metallizzato', service: 'Pacchetto Premium', desc: 'Lavaggio manuale completo, cerchi, interni e vapore.', category: 'lavaggio' },
+      { beforeURL: null, afterURL: null, car: 'Audi A4 · Grigio Argento', service: 'Correzione Verniciatura 2-Step', desc: 'Rimozione completa micro-graffi con polish professionale.', category: 'lucidatura' },
+      { beforeURL: null, afterURL: null, car: 'Porsche 911 · Bianco', service: 'Ceramic Coating', desc: 'Correzione 2-step + applicazione ceramic coating multi-anno.', category: 'ceramic' },
+      { beforeURL: null, afterURL: null, car: 'Mercedes GLE · Pelle Beige', service: 'Pulizia Interni + Pelle', desc: 'Trattamento completo pelle, tappeti, vapore e ozonizzazione.', category: 'interni' },
+    ];
+    items = placeholders;
+  }
+
+  grid.innerHTML = items.map(item => `
+    <div class="ba-card" data-cat="${item.category || 'lavaggio'}">
+      <div class="ba-imgs">
+        <div class="ba-img bfr">
+          ${item.beforeURL ? `<img src="${item.beforeURL}" alt="Prima">` : '<div class="ba-placeholder">🚗</div>'}
+          <div class="ba-lbl b">Prima</div>
+        </div>
+        <div class="ba-img aftr">
+          ${item.afterURL ? `<img src="${item.afterURL}" alt="Dopo">` : '<div class="ba-placeholder">🚗</div>'}
+          <div class="ba-lbl a">Dopo</div>
+        </div>
+        <div class="ba-div"></div>
+      </div>
+      <div class="ba-info">
+        <div class="ba-svc">// ${item.service || ''}</div>
+        <div class="ba-car-name">${item.car || ''}</div>
+        <div class="ba-desc">${item.desc || ''}</div>
+      </div>
+    </div>
+  `).join('');
+
+  window._currentFilter = window._currentFilter || 'all';
+  applyFilter(window._currentFilter);
+}
+
+function filterGal(cat, btn) {
+  document.querySelectorAll('.fbtn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  window._currentFilter = cat;
+  applyFilter(cat);
+}
+
+function applyFilter(cat) {
+  document.querySelectorAll('.ba-card').forEach(c => {
+    c.style.display = (cat === 'all' || c.dataset.cat === cat) ? 'block' : 'none';
+  });
+}
+
+// ============================================================
+// PHOTO UPLOAD
+// ============================================================
+function toggleUploadPanel() {
+  const panel = document.getElementById('upload-panel');
+  panel.classList.toggle('open');
+}
+
+function previewFile(input, side) {
+  const file = input.files[0];
+  if (!file) return;
+  const drop = document.getElementById('drop-' + side);
+  const existing = drop.querySelector('.upload-preview');
+  if (existing) existing.remove();
+  const img = document.createElement('img');
+  img.className = 'upload-preview';
+  img.src = URL.createObjectURL(file);
+  drop.appendChild(img);
+  drop.classList.add('has-file');
+}
+
+async function uploadPhotoPair() {
+  const beforeFile = document.getElementById('file-before').files[0];
+  const afterFile = document.getElementById('file-after').files[0];
+  const car = document.getElementById('u-car').value;
+  const service = document.getElementById('u-service').value;
+  const desc = document.getElementById('u-desc').value;
+  const category = document.getElementById('u-category').value;
+
+  if (!beforeFile || !afterFile || !car) {
+    showToast('⚠️', 'Carica entrambe le foto e inserisci il modello auto.');
+    return;
+  }
+
+  const btn = document.getElementById('upload-btn');
+  const progress = document.getElementById('upload-progress');
+  const fill = document.getElementById('progress-fill');
+
+  btn.disabled = true;
+  progress.style.display = 'block';
+  fill.style.width = '30%';
+
+  try {
+    fill.style.width = '60%';
+    await window.uploadGalleryPair(beforeFile, afterFile, { car, service, desc, category });
+    fill.style.width = '100%';
+    showToast('✅', 'Foto caricate con successo!');
+    setTimeout(() => {
+      progress.style.display = 'none';
+      fill.style.width = '0%';
+      btn.disabled = false;
+      document.getElementById('upload-panel').classList.remove('open');
+      // Reset
+      ['file-before','file-after'].forEach(id => document.getElementById(id).value = '');
+      ['drop-before','drop-after'].forEach(id => {
+        const d = document.getElementById(id);
+        d.classList.remove('has-file');
+        const img = d.querySelector('.upload-preview');
+        if (img) img.remove();
+      });
+      loadGalleryFromFirebase();
+    }, 800);
+  } catch(e) {
+    showToast('❌', 'Errore nel caricamento. Riprova.');
+    btn.disabled = false;
+    progress.style.display = 'none';
+  }
+}
+
+// ============================================================
+// BOOKING STATE
+// ============================================================
+let S = { pkg:'Basic', price:'CHF 65', amount:65, tech:'Qualsiasi', date:null, time:null };
+
+function selectPkgBtn(pkg, price, key, amount) {
+  S.pkg=pkg; S.price=price; S.amount=amount;
+  ['basic','premium','deluxe'].forEach(k => document.getElementById('ps-'+k).classList.remove('sel'));
+  document.getElementById('ps-'+key).classList.add('sel');
+  document.getElementById('s-pkg').textContent=pkg;
+  document.getElementById('s-price').textContent=price;
+}
+
+function selectPkgDirect(pkg, price, key) {
+  const amounts = {basic:65, premium:149, deluxe:259};
+  S.pkg=pkg; S.price=price; S.amount=amounts[key]||65;
+  ['basic','premium','deluxe'].forEach(k => { const el=document.getElementById('ps-'+k); if(el) el.classList.remove('sel'); });
+  const el = document.getElementById('ps-'+key);
+  if(el) el.classList.add('sel');
+  const sp=document.getElementById('s-pkg'); if(sp) sp.textContent=pkg;
+  const spr=document.getElementById('s-price'); if(spr) spr.textContent=price;
+}
+
+function selTech(el) {
+  document.querySelectorAll('.team-pill').forEach(b => b.classList.remove('sel'));
+  el.classList.add('sel');
+  S.tech = el.textContent;
+  document.getElementById('s-tech').textContent = S.tech;
+}
+
+// ============================================================
+// CALENDAR
+// ============================================================
+const MONTHS=['Gennaio','Febbraio','Marzo','Aprile','Maggio','Giugno','Luglio','Agosto','Settembre','Ottobre','Novembre','Dicembre'];
+const WD=['Lu','Ma','Me','Gi','Ve','Sa','Do'];
+let curM = new Date(); curM.setDate(1);
+
+function renderCal() {
+  const grid=document.getElementById('cal-grid');
+  const lbl=document.getElementById('cal-lbl');
+  if(!grid||!lbl) return;
+  const y=curM.getFullYear(), m=curM.getMonth();
+  lbl.textContent=MONTHS[m]+' '+y;
+  grid.innerHTML='';
+  WD.forEach(d=>{const e=document.createElement('div');e.className='cal-dl';e.textContent=d;grid.appendChild(e);});
+  const first=(new Date(y,m,1).getDay()+6)%7;
+  const days=new Date(y,m+1,0).getDate();
+  const today=new Date(); today.setHours(0,0,0,0);
+  for(let i=0;i<first;i++){const e=document.createElement('div');e.className='cal-d empty';grid.appendChild(e);}
+  for(let d=1;d<=days;d++){
+    const el=document.createElement('div');
+    const date=new Date(y,m,d);
+    el.className='cal-d'; el.textContent=d;
+    if(date<today) el.classList.add('past');
+    else if(date.toDateString()===today.toDateString()) el.classList.add('today');
+    if(S.date&&date.toDateString()===S.date.toDateString()) el.classList.add('sel');
+    el.onclick=()=>{
+      if(el.classList.contains('past')) return;
+      S.date=date;
+      document.getElementById('s-date').textContent=d+' '+MONTHS[m]+' '+y;
+      renderCal(); renderSlots();
+    };
+    grid.appendChild(el);
+  }
+}
+
+function changeMonth(dir){curM.setMonth(curM.getMonth()+dir);renderCal();}
+
+// ============================================================
+// TIME SLOTS
+// ============================================================
+const TAKEN=['09:00','11:00','14:30'];
+const ALL=['08:00','08:30','09:00','09:30','10:00','10:30','11:00','11:30','12:00','13:00','13:30','14:00','14:30','15:00','15:30','16:00','16:30','17:00'];
+
+function renderSlots(){
+  const grid=document.getElementById('slots-grid');
+  if(!grid) return;
+  grid.innerHTML='';
+  ALL.forEach(t=>{
+    const btn=document.createElement('button');
+    btn.className='slot'; btn.textContent=t;
+    const taken=TAKEN.includes(t);
+    if(taken) btn.classList.add('taken');
+    if(S.time===t) btn.classList.add('sel');
+    btn.onclick=()=>{
+      if(taken) return;
+      S.time=t;
+      document.getElementById('s-time').textContent=t;
+      renderSlots();
+    };
+    grid.appendChild(btn);
+  });
+}
+
+// ============================================================
+// SUBMIT BOOKING — Firebase + Stripe + EmailJS + Google Calendar
+// ============================================================
+async function submitBooking() {
+  const name=document.getElementById('f-name').value.trim();
+  const phone=document.getElementById('f-phone').value.trim();
+  const email=document.getElementById('f-email').value.trim();
+  const car=document.getElementById('f-car').value.trim();
+
+  if(!name||!email||!S.date||!S.time){
+    showToast('⚠️','Compila tutti i dati e seleziona data e orario.');
+    return;
+  }
+
+  const btn=document.getElementById('book-btn');
+  btn.disabled=true;
+  btn.textContent='ELABORAZIONE...';
+
+  try {
+    // 1️⃣ STRIPE PAYMENT
+    let paymentSuccess = true;
+    if (stripe && cardElement) {
+      const { paymentMethod, error } = await stripe.createPaymentMethod({ type:'card', card:cardElement });
+      if (error) {
+        document.getElementById('stripe-error').style.display='block';
+        document.getElementById('stripe-error').textContent=error.message;
+        btn.disabled=false; btn.textContent='CONFERMA & PAGA →';
+        return;
+      }
+      // In produzione: invia paymentMethod.id al tuo backend per creare il PaymentIntent
+      console.log('Payment Method ID:', paymentMethod.id);
+    }
+
+    // 2️⃣ SAVE TO FIREBASE
+    const bookingData = {
+      name, phone, email, car,
+      package: S.pkg, price: S.price, amount: S.amount,
+      technician: S.tech,
+      date: S.date.toISOString().split('T')[0],
+      time: S.time,
+      dateFormatted: document.getElementById('s-date').textContent,
+    };
+
+    let bookingId = 'demo-' + Date.now();
+    if (window.saveBookingToFirebase) {
+      try { bookingId = await window.saveBookingToFirebase(bookingData); } catch(e) { console.log('Firebase not configured yet'); }
+    }
+
+    // 3️⃣ SEND EMAIL via EmailJS
+    try {
+      await emailjs.send(CONFIG.EMAILJS_SERVICE_ID, CONFIG.EMAILJS_TEMPLATE_ID, {
+        to_name: name,
+        to_email: email,
+        package: S.pkg,
+        price: S.price,
+        date: bookingData.dateFormatted,
+        time: S.time,
+        technician: S.tech,
+        car: car,
+        booking_id: bookingId,
+      });
+    } catch(e) { console.log('EmailJS not configured yet:', e); }
+
+    // 4️⃣ GOOGLE CALENDAR
+    addToGoogleCalendar(bookingData);
+
+    // SUCCESS
+    document.getElementById('success-ov').classList.add('show');
+    showToast('✅', 'Prenotazione confermata!');
+
+  } catch(e) {
+    console.error(e);
+    showToast('❌', 'Errore. Riprova o contattaci direttamente.');
+  } finally {
+    btn.disabled=false;
+    btn.textContent='CONFERMA & PAGA →';
+  }
+}
+
+// ============================================================
+// GOOGLE CALENDAR
+// ============================================================
+function addToGoogleCalendar(booking) {
+  // Creates a Google Calendar event via the "Add to Calendar" URL (no auth needed)
+  const startDate = booking.date.replace(/-/g,'');
+  const [h, m] = booking.time.split(':');
+  const endH = String(parseInt(h)+2).padStart(2,'0'); // +2 ore di default
+  const startDT = `${startDate}T${h}${m}00`;
+  const endDT = `${startDate}T${endH}${m}00`;
+  const title = encodeURIComponent(`TCH — ${booking.package} · ${booking.car}`);
+  const details = encodeURIComponent(`Cliente: ${booking.name}\nTelefono: ${booking.phone}\nEmail: ${booking.email}\nAuto: ${booking.car}\nTecnico: ${booking.technician}\nPrezzo: ${booking.price}`);
+  const gcalURL = `https://calendar.google.com/calendar/render?action=TEMPLATE&text=${title}&dates=${startDT}/${endDT}&details=${details}`;
+  // Apre il link in background — l'admin può aggiungerlo al proprio calendario
+  console.log('Google Calendar URL:', gcalURL);
+  // In produzione usa Google Calendar API con OAuth per sync automatico
+}
+
+// ============================================================
+// ADMIN BOOKINGS
+// ============================================================
+function renderAdminBookings(bookings) {
+  const list = document.getElementById('bookings-list');
+  if (!list) return;
+
+  const today = new Date().toISOString().split('T')[0];
+  const weekAgo = new Date(Date.now() - 7*24*60*60*1000).toISOString().split('T')[0];
+  const todayCount = bookings.filter(b => b.date === today).length;
+  const weekCount = bookings.filter(b => b.date >= weekAgo).length;
+  const pendingCount = bookings.filter(b => b.status === 'pending').length;
+
+  document.getElementById('stat-today').textContent = todayCount;
+  document.getElementById('stat-week').textContent = weekCount;
+  document.getElementById('stat-total').textContent = bookings.length;
+  document.getElementById('stat-pending').textContent = pendingCount;
+
+  if (bookings.length === 0) {
+    list.innerHTML = '<div style="padding:32px;text-align:center;color:var(--muted)">Nessuna prenotazione ancora.</div>';
+    return;
+  }
+
+  list.innerHTML = bookings.map(b => `
+    <div class="t-row">
+      <span style="font-weight:500">${b.name}</span>
+      <span style="color:var(--muted)">${b.package}</span>
+      <span style="color:var(--muted)">${b.technician||'—'}</span>
+      <span style="font-family:'DM Mono',monospace;font-size:12px">${b.dateFormatted||b.date}<br>${b.time}</span>
+      <span><span class="status-badge s-${b.status}">${b.status==='pending'?'In attesa':b.status==='confirmed'?'Confermato':'Annullato'}</span></span>
+      <span style="font-family:'DM Mono',monospace;font-size:12px;color:var(--accent)">${b.price}</span>
+    </div>
+  `).join('');
+}
+
+// ============================================================
+// GALLERY FILTER & HELPERS
+// ============================================================
+function closeSuccess() {
+  document.getElementById('success-ov').classList.remove('show');
+  showPage('home');
+}
+
+function showToast(icon, msg) {
+  const toast = document.getElementById('toast');
+  document.getElementById('toast-icon').textContent = icon;
+  document.getElementById('toast-msg').textContent = msg;
+  toast.classList.add('show');
+  setTimeout(() => toast.classList.remove('show'), 3500);
+}
+
+// ============================================================
+// INIT
+// ============================================================
+renderCal();
+renderSlots();
+renderGallery([]); // Will be overridden by Firebase once connected
+
+/
